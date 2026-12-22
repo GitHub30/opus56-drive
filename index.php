@@ -3491,6 +3491,7 @@ const TEXT = [
     'key_step' => ['前 / 次のファイル', 'Previous / next file', '上一个/下一个文件', '이전/다음 파일', 'Tệp trước / sau'],
     'key_zoom' => ['拡大 / 縮小', 'Zoom in / out', '放大/缩小', '확대/축소', 'Phóng to / thu nhỏ'],
     'key_play' => ['再生 / 一時停止', 'Play / pause', '播放/暂停', '재생/일시정지', 'Phát / tạm dừng'],
+    'key_video' => ['動画を全画面表示', 'Full-screen video', '视频全屏', '동영상 전체 화면', 'Video toàn màn hình'],
     'key_indent' => ['字下げ / 戻す', 'Indent / outdent', '增加/减少缩进', '들여쓰기/내어쓰기', 'Thụt lề / bỏ thụt lề'],
 
     // API の使い方
@@ -5298,7 +5299,7 @@ const ACTIONS = {
   view: { icon: 'grid', key: 'V', run: () => { view.mode = view.mode === 'grid' ? 'list' : 'grid'; pref.set('view', view.mode); render(); } },
   sort: { icon: 'sort', key: 'S', run: (_, from) => openSortMenu(from ?? $('[data-act="sort"]')) },
   theme: { icon: 'auto', key: 'T', run: () => switchTheme() },
-  fullscreen: { icon: 'full', key: 'F', when: () => document.fullscreenEnabled, run: () => (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen()) },
+  fullscreen: { icon: 'full', key: 'F', when: () => document.fullscreenEnabled, run: toggleFullscreen },
   api: { icon: 'api', key: 'A', run: apiDialog },
   keys: { icon: 'keyboard', key: '?', run: keysDialog },
   settings: { icon: 'gear', key: ',', run: settingsDialog },
@@ -5406,6 +5407,13 @@ document.addEventListener('paste', (e) => {
 });
 
 /* ---- 各操作の処理 ---- */
+
+/** 動画を表示しているときは動画だけを、それ以外は画面全体を、全画面にする。もう一度で元に戻す */
+function toggleFullscreen() {
+  const video = $('.viewer video');
+  const full = document.fullscreenElement;
+  return (video ? full === video : full) ? document.exitFullscreen() : (video ?? document.documentElement).requestFullscreen();
+}
 
 function download(items) {
   const query = items.length === 1 ? 'path=' + encodeURIComponent(items[0].path) : items.map((i) => 'paths[]=' + encodeURIComponent(i.path)).join('&');
@@ -6135,20 +6143,23 @@ function openViewer(first) {
     ...stage.querySelectorAll('.nav'));
   };
 
-  box.addEventListener('keydown', (e) => {
-    if (e.target.closest('.menu, dialog') !== box || currentMenu) return;
+  /** 画面の矢印を押すとボタンごと入れ替わってフォーカスが外れるので、ダイアログではなく文書全体で受け取る */
+  const onKey = (e) => {
+    const from = e.target.closest('.menu, dialog');
+    if (currentMenu || frontLayer() !== box || (from && from !== box)) return;
     const key = keyName(e);
     const name = BY_KEY[key];
     const media = $('video, audio', stage);
     if (zoom?.key(key)) e.preventDefault();
     else if ((key === 'ArrowLeft' || key === 'ArrowRight') && document.activeElement !== media) step(key === 'ArrowLeft' ? -1 : 1);
     else if (key === 'Space' && media && document.activeElement !== media && !e.target.closest('button')) { e.preventDefault(); if (media.paused) media.play(); else media.pause(); }
-    else if (['download', 'edit', 'info', 'chmod', 'copy_to', 'move_to', 'remove', 'fullscreen', ...COPY_MENU].includes(name) && canRun(name, [item])) { e.preventDefault(); act(name); }
-  });
+    else if (['download', 'edit', 'info', 'chmod', 'copy_to', 'move_to', 'remove', 'fullscreen', ...COPY_MENU].includes(name) && canRun(name, [item])) { e.preventDefault(); if (!e.repeat) act(name); }
+  };
+  document.addEventListener('keydown', onKey);
   opened = {
     item,
     leave: () => Promise.resolve(true),
-    hide: () => { zoom?.stop(); stage.replaceChildren(); opened = null; box.close(); },
+    hide: () => { document.removeEventListener('keydown', onKey); zoom?.stop(); stage.replaceChildren(); opened = null; box.close(); },
   };
   show(item);
 }
@@ -6157,6 +6168,17 @@ function showMedia(stage, item, kind, ended, failed) {
   const media = el(kind, { controls: true, autoplay: true, playsinline: true, preload: 'metadata',
     poster: kind === 'video' && item.thumb ? apiUrl('thumb', { path: item.path, size: 'l', v: item.mtime }) : null });
   if (kind === 'audio') media.addEventListener('ended', ended);
+  // 全画面の間は動画にフォーカスを置く。← → が「前後のファイル」ではなく、ブラウザー標準のシークになる
+  let back;
+  media.addEventListener('fullscreenchange', () => {
+    if (document.fullscreenElement === media) {
+      back = document.activeElement;
+      media.focus({ preventScroll: true });
+    } else {
+      media.blur();
+      back?.focus({ preventScroll: true });
+    }
+  });
   loadFrom(media, item, () => failed(t('no_play')));
   stage.classList.add('k-' + kind);
   stage.append(kind === 'video' ? media : el('div', { class: 'plain' }, el('span', { class: 'pic' }, icon('audio')), el('p', {}, item.name), media));
@@ -7078,7 +7100,7 @@ function keysDialog() {
     body: [
       section(t('keys_move'), [line('↑ ↓ ← →', t('key_move')), line('Shift+↑ ↓', t('key_extend')), line('Space', t('key_toggle')), line('Home / End', t('key_ends')), line('Escape', t('a_clear'))]),
       section(t('keys_actions'), names.map((n) => line(ACTIONS[n].key, t('a_' + n)))),
-      section(t('keys_viewer'), [line('← →', t('key_step')), line('+ / −', t('key_zoom')), line('0', t('zoom_fit')), line('Space', t('key_play'))]),
+      section(t('keys_viewer'), [line('← →', t('key_step')), line('+ / −', t('key_zoom')), line('0', t('zoom_fit')), line('Space', t('key_play')), line('F', t('key_video'))]),
       section(t('keys_editor'), [line('Ctrl+S', t('save')), line('Ctrl+F', t('find')), line('Alt+Z', t('wrap')), line('Tab / Shift+Tab', t('key_indent'))]),
     ],
   });
