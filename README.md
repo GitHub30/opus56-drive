@@ -87,7 +87,7 @@ curl -fLO https://raw.githubusercontent.com/GitHub30/opus56-drive/HEAD/index.php
 
 ### VPS に置く（Ubuntu 24.04）
 
-VPS では PHP が `www-data` というユーザーで動くので、**管理するフォルダーと設定の保存先を必ず指定します**。指定しないと設定が `/tmp` に保存され、サーバーの再起動などで消えたときに、パスワードが初期値に戻ってしまいます。
+VPS では PHP が `www-data` というユーザーで動くので、**管理するフォルダーと設定の保存先を必ず指定します**。指定しないと、PHP が書き込める場所がないため、アップロードもパスワードの変更もできません。
 
 1. Web サーバーと PHP を入れます。
 
@@ -182,6 +182,9 @@ php -S localhost:8000
 
 画面で変更したユーザー名とパスワードは `DATA_DIR` の `settings.php` に保存され、`index.php` に書いた値より優先されます。
 
+> [!WARNING]
+> 後から `DATA_DIR` を変えるときは、先に `settings.php` を新しい保存先へコピーしてください。コピーしないと、パスワードが `index.php` に書いた値に戻ります。`DATA_DIR` が空なら、`ROOT_DIR` を変えるときも同じです。
+
 ### 公開 URL
 
 `public_html` の中にあるファイルは、フォルダーの名前から公開 URL を組み立てます。`public_html` の外にあるファイルには付きません。
@@ -259,9 +262,11 @@ curl -u admin:PASSWORD -X DELETE "https://example.com/drive/index.php?api=delete
 | 真っ白な画面や HTTP 500 になる、または `HomeDrive requires PHP 8.3 or later.` と出る | PHP が古い可能性があります。8.3 以上に切り替えます。`index.php` を書き換えた直後なら、引用符の閉じ忘れと文字コード（BOM）を確認します |
 | 「ログインの失敗が続いたため、一時的に制限しています」と出る | 10 分待つか、`.homedrive` の中の `throttle` フォルダーを削除します |
 | 画面は使えるのに、API が 401 になる | 「設定」の「.htaccess の設定を確認・追記する」を押します。自分で管理している Apache では、`AllowOverride All` か `CGIPassAuth On` を設定します |
+| 「設定などの保存先（.homedrive）を PHP が読み書きできません」と出る | かっこの中に出たフォルダーの所有者を、PHP を動かしているユーザーに変えます。VPS なら `sudo chown -R www-data: フォルダー` です。初期パスワードに戻るのを防ぐため、直すまで開けません |
+| 「変更を保存できる場所がサーバーにありません」と出る | 保存先のフォルダーを作り、`DATA_DIR` に指定します（[VPS に置く](#vps-に置くubuntu-2404)の手順 2 と 3） |
 | コピーした公開 URL が開けない | [公開 URL](#公開-url) のサブドメインの設定を確認します |
 | コードの保存や `.htaccess` の操作が 403 になる | サーバーの WAF が止めている可能性があります。エックスサーバーでは、サーバーパネルの「WAF設定」を確認します（[公式 FAQ](https://www.xserver.ne.jp/support/faq/service_hp_trouble_403.php)） |
-| nginx で、API のアップロードと削除だけ 405 になる | URL を `…/drive/?api=` ではなく `…/drive/index.php?api=` にします |
+| API のアップロードや削除が 405 や 301 になる | 画面の「API の使い方」に出る URL を使います。`index.php` を付けるかどうかは、サーバーによって違います |
 | curl で大きなファイルを送ると 413 になる | サーバーの 1 回あたりの上限です。画面から送るか、「API の使い方」にある「途中から再開できるアップロード」を使います |
 
 ## セキュリティ

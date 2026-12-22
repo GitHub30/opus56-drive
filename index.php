@@ -6,6 +6,7 @@
  *          index.php / app.php など、ファイル名は自由に変えられます。
  * ログイン: 初期値は admin / myakumyaku です。公開する前に画面の「設定」から変更してください。
  * データ : 変更したパスワード・サムネイル・アップロード途中のデータは ~/.homedrive に保存します。
+ *          PHP がそこを読み書きできないときは、初期パスワードに戻るのを防ぐため、直るまで開けません。
  *
  * 目次   : 1.設定  2.共通関数  3.パス検証  4.設定値の保存  5.認証  6.ファイル情報と公開URL
  *          7.サムネイル  8.圧縮・解凍  9.長時間処理(ジョブ)  10.API  11.htaccess
@@ -72,6 +73,19 @@ function self_path(): string
         $uri = substr($uri, 0, -strlen($info));
     }
     return '/' . ltrim($uri, '/');   // "//host" 形式を残すと外部へのリダイレクトに悪用されるため必ず1本にする
+}
+
+/**
+ * フォルダーの URL (例: /drive/) で開いているとき、API の例に付け足すファイル名。
+ * nginx などは、フォルダーの URL への PUT と DELETE を PHP に渡さず 405 で断る。
+ * Apache はどちらでも受け付けるので付け足さない (/index.php を / へ転送する .htaccess を置いたサイトでも使えるように)。
+ */
+function script_name(): string
+{
+    $self = self_path();
+    $script = $_SERVER['SCRIPT_NAME'] ?? '';
+    $direct = str_ends_with($self, '/') && rawurldecode($self) . base($script) === $script;
+    return $direct && !preg_match('/^(?:Apache|LiteSpeed)/i', $_SERVER['SERVER_SOFTWARE'] ?? '') ? rawurlencode(base($script)) : '';
 }
 
 function is_https(): bool
@@ -438,50 +452,117 @@ function unique_path(string $abs, array $used = []): string
     }
 }
 
-/** 設定やセッションを置く場所。Web から直接読めない場所を優先する */
+/** ほかに書き込める場所がないときに使う、一時フォルダーの中の置き場所。再起動などで消えるので、設定は保存しない */
+function temp_dir(): string
+{
+    return slash(sys_get_temp_dir()) . '/homedrive-' . substr(hash('sha256', __DIR__ . (int) try_call('posix_geteuid')), 0, 20);
+}
+
+/** PHP を動かしているユーザーの番号。posix 拡張がなければ、作ったファイルの所有者で調べる。分からなければ false */
+function own_uid(): int|false
+{
+    static $uid = null;
+    if ($uid === null) {
+        $uid = try_call('posix_geteuid');
+        if (!is_int($uid)) {
+            $file = @tmpfile();
+            $uid = $file ? fstat($file)['uid'] : false;
+        }
+    }
+    return $uid;
+}
+
+/** 中を読み書きできるディレクトリか。権限が足りなくても、自分のものなら直して使う */
+function usable_dir(string $dir): bool
+{
+    $ok = static fn(): bool => is_writable($dir) && (DIRECTORY_SEPARATOR === '\\' || is_executable($dir));
+    return @is_dir($dir) && ($ok() || (try_call('chmod', $dir, 0700) && $ok()));
+}
+
+/** 設定やセッションを置く場所。$sub を渡すと、その中のディレクトリ。使えなければ止める */
 function data_dir(string $sub = ''): string
 {
     static $dir = null;
     if ($dir === null) {
-        $list = [];
-        if (DATA_DIR !== '') {
-            $list[] = rtrim(slash(DATA_DIR), '/');
-        } else {
-            $home = root() . '/.homedrive';
-            $doc = real($_SERVER['DOCUMENT_ROOT'] ?? '');
-            if ($doc !== '' && inside(root_real() . '/.homedrive', $doc)) {
-                $list[] = slash(dirname($doc)) . '/.homedrive';
-            }
-            $list[] = $home;
+        $dir = choose_data_dir();
+        if (!is_file("$dir/settings.php")) {
+            adopt_settings($dir);
         }
-        $uid = (int) try_call('posix_geteuid');
-        $temp = slash(sys_get_temp_dir()) . '/homedrive-' . substr(hash('sha256', __DIR__ . $uid), 0, 20);
-        $list[] = $temp;
-        foreach ($list as $d) {
-            if (!is_dir($d)) {
-                @mkdir($d, 0700, true);
-            }
-            // 共有の /tmp では、他人が先に作ったディレクトリやリンクを信用しない
-            if ($d === $temp && (is_link($d) || (function_exists('posix_geteuid') && @fileowner($d) !== $uid))) {
-                continue;
-            }
-            if (is_dir($d) && is_writable($d)) {
-                $dir = $d;
-                break;
-            }
-        }
-        if ($dir === null) {
-            throw new \RuntimeException('No writable data directory. Set DATA_DIR in ' . base(__FILE__));
-        }
-        if (!is_file("$dir/.htaccess")) {
+        if (!is_file("$dir/.htaccess")) {            // 初めて使う場所
             @file_put_contents("$dir/.htaccess", "Require all denied\n");
             @file_put_contents("$dir/index.html", '');
         }
     }
-    if ($sub !== '' && !is_dir("$dir/$sub")) {
-        @mkdir("$dir/$sub", 0700, true);
+    if ($sub === '') {
+        return $dir;
     }
-    return $sub === '' ? $dir : "$dir/$sub";
+    if (!usable_dir("$dir/$sub") && !@mkdir("$dir/$sub", 0700, true) && !usable_dir("$dir/$sub")) {
+        fail_data_dir("/$sub");
+    }
+    return "$dir/$sub";
+}
+
+/** 置き場所を使えないので止める。ログイン前の人にも見えるので、絶対パスは出さない */
+function fail_data_dir(string $sub = ''): never
+{
+    $place = (DATA_DIR !== '' ? 'DATA_DIR' : '.homedrive') . $sub;
+    fail(500, 'data_dir', "PHP cannot read and write its data directory ($place)."
+        . ' Check that it exists, belongs to the user running PHP, and has permission 700.', ['place' => $place]);
+}
+
+/**
+ * 置き場所を選ぶ。Web から直接読めない場所を優先する。
+ * 使うはずの場所を使えないときに黙って別の場所を使うと、変更したパスワードが読めず、
+ * 公開されている初期パスワードでログインできてしまう。そのため、直せなければ止める。
+ */
+function choose_data_dir(): string
+{
+    if (DATA_DIR !== '') {
+        $list = [rtrim(slash(DATA_DIR), '/')];
+    } else {
+        $list = [root() . '/.homedrive'];
+        $doc = real($_SERVER['DOCUMENT_ROOT'] ?? '');
+        if ($doc !== '' && inside(root_real() . '/.homedrive', $doc)) {
+            array_unshift($list, slash(dirname($doc)) . '/.homedrive');
+        }
+    }
+    $exists = static fn(string $d): bool => @file_exists($d) || @is_link($d);
+    foreach (array_filter($list, $exists) ?: $list as $d) {      // すでにあるなら、それを使い続ける
+        if (!$exists($d)) {
+            @mkdir($d, 0700, true);
+        }
+        if (usable_dir($d)) {
+            return $d;
+        }
+        if (DATA_DIR !== '' || $exists($d)) {
+            fail_data_dir();
+        }
+    }
+    $temp = temp_dir();
+    @mkdir($temp, 0700);
+    // 共有の /tmp では、他人が先に作ったディレクトリやリンクを信用しない
+    if (@is_link($temp) || @fileowner($temp) !== own_uid() || !usable_dir($temp)) {
+        fail_data_dir();
+    }
+    return $temp;
+}
+
+/**
+ * 以前の版が一時フォルダーに保存した設定を引き継ぐ。引き継がないと、変更したパスワードが初期パスワードに戻ってしまう。
+ * 他人が置いた設定を信用しないよう、自分のフォルダーだと確かめられるときだけ引き継ぐ。
+ */
+function adopt_settings(string $dir): void
+{
+    $temp = temp_dir();
+    $owner = $dir === $temp || @is_link($temp) ? false : @fileowner($temp);
+    if ($owner === false || $owner !== own_uid()) {
+        return;
+    }
+    $saved = @file_get_contents("$temp/settings.php");
+    if ($saved !== false) {                          // 同時に来た別のリクエストが先に移し終えていれば false になる
+        write_atomic("$dir/settings.php", $saved, 0600) || fail(500, 'io', 'Could not save the settings.');
+        @unlink("$temp/settings.php");
+    }
 }
 
 /** アプリ本体とデータ置き場を、誤って消したり動かしたりできないようにする (設定が消えると初期パスワードに戻ってしまう) */
@@ -529,9 +610,13 @@ function settings(?array $change = null): array
     if ($saved === null) {
         $saved = [];
         if (is_file($file)) {
-            $json = json_decode(substr((string) @file_get_contents($file), strlen(GUARD)), true);
+            // 読めないときや壊れているときに空の設定として扱うと、初期パスワードに戻ってしまうので止める
+            $text = @file_get_contents($file);
+            if ($text === false) {
+                fail_data_dir('/settings.php');
+            }
+            $json = json_decode(substr($text, strlen(GUARD)), true);
             if (!is_array($json)) {
-                // 既定のパスワードに戻ってしまわないよう、壊れていたら止める
                 throw new \RuntimeException('settings.php in the data directory (.homedrive) is broken. Delete it to reset the settings.');
             }
             $saved = $json;
@@ -544,6 +629,28 @@ function settings(?array $change = null): array
         }
     }
     return $saved + ['https' => true, 'subdomain' => true, 'direct' => true];
+}
+
+/** 設定を保存できる場所がなければ、案内に使う値を返す */
+function no_storage(): ?array
+{
+    if (data_dir() !== temp_dir()) {
+        return null;
+    }
+    $uid = try_call('posix_geteuid');
+    $pw = is_int($uid) ? try_call('posix_getpwuid', $uid) : false;
+    // 以前の版が一時フォルダーに保存したパスワードが残っている間は、LOGIN_PASSWORD を書き換えても効かない
+    return ['user' => $pw['name'] ?? $_SERVER['USER'] ?? '?', 'file' => map(slash(__FILE__)), 'edit' => !isset(settings()['pass'])];
+}
+
+/** 一時フォルダーに保存すると、消えたときに初期パスワードへ戻ってしまう。保存したように見せず、変更を断る */
+function need_storage(): void
+{
+    $hint = no_storage();
+    if ($hint !== null) {
+        fail(500, 'no_storage', "This server has no place to keep changed settings. Create a directory that the user running PHP ({$hint['user']}) can write to,"
+            . " and set it as DATA_DIR in {$hint['file']}." . ($hint['edit'] ? ' To change only the password, you can also edit LOGIN_PASSWORD in the same file.' : ''), $hint);
+    }
 }
 
 /* ============================================================================
@@ -585,6 +692,15 @@ function login_version(): string
 function uses_default_password(): bool
 {
     return LOGIN_PASSWORD === 'myakumyaku' && login_secret() === LOGIN_PASSWORD;
+}
+
+/** 画面の上に出す、パスワードについての注意。なければ空文字 */
+function password_notice(): string
+{
+    if (uses_default_password()) {
+        return 'weak';
+    }
+    return LOGIN_PASSWORD === 'myakumyaku' && no_storage() !== null ? 'volatile' : '';     // 以前の版が一時フォルダーに保存したまま
 }
 
 /** 接続元ごとの失敗回数を記録するファイル (IPv6 は /64 単位) */
@@ -1284,7 +1400,7 @@ function collect_garbage(): void
 {
     $days = ['tmp' => 1, 'jobs' => 1, 'throttle' => 1, 'uploads' => 7, 'thumbs' => 180];
     foreach ($days as $sub => $keep) {
-        foreach (walk(data_dir($sub), '') as [$p, , $type]) {
+        foreach (walk(data_dir() . "/$sub", '') as [$p, , $type]) {
             // .done はアップロード完了の控えで、応答が届かなかった場合の再送にだけ使う
             if ($type === 'f' && (int) @filemtime($p) < time() - (str_ends_with($p, '.done') ? 3600 : $keep * 86400)) {
                 @unlink($p);
@@ -2317,6 +2433,7 @@ function api_logout(): array
 
 function api_password(): array
 {
+    need_storage();
     if (!attempt_login(login_user(), param('current'))) {
         fail(403, 'bad_password', 'The current password is wrong.');
     }
@@ -2340,7 +2457,11 @@ function api_password(): array
 
 function api_settings(): array
 {
-    settings(['https' => flag('https'), 'subdomain' => flag('subdomain'), 'direct' => flag('direct')]);
+    $new = ['https' => flag('https'), 'subdomain' => flag('subdomain'), 'direct' => flag('direct')];
+    if ($new != public_settings()) {
+        need_storage();
+        settings($new);
+    }
     if (flag('clear_thumbs')) {
         foreach (walk(data_dir('thumbs'), '') as [$p, , $type]) {
             if ($type === 'f') {
@@ -3265,6 +3386,16 @@ function tr(string $key): string
     return strings()[$key] ?? $key;
 }
 
+/** エラーを、選ばれた言語の文にする。画面側の errorText() に合わせてある */
+function error_text(array $error): string
+{
+    $vars = [];
+    foreach (array_filter($error, is_scalar(...)) as $key => $value) {
+        $vars['{' . $key . '}'] = (string) $value;
+    }
+    return strtr(strings()['e_' . $error['code']] ?? $error['message'], $vars);
+}
+
 const TEXT = [
     // 共通
     'description' => ['ホームディレクトリのファイルをブラウザーで管理できるクラウドドライブです。', 'A cloud drive for managing the files in your home directory from the browser.', '在浏览器中管理主目录文件的云盘。', '홈 디렉터리의 파일을 브라우저에서 관리하는 클라우드 드라이브입니다.', 'Ổ đĩa đám mây giúp quản lý tệp trong thư mục chính ngay trên trình duyệt.'],
@@ -3296,6 +3427,7 @@ const TEXT = [
     'reveal' => ['パスワードを表示', 'Show password', '显示密码', '비밀번호 표시', 'Hiện mật khẩu'],
     'remember' => ['ログイン状態を保持する', 'Keep me signed in', '保持登录状态', '로그인 상태 유지', 'Duy trì đăng nhập'],
     'weak' => ['初期パスワードのままです。第三者に操作されないよう変更してください。', 'You are still using the default password. Change it to keep others out.', '您仍在使用初始密码。为防止他人操作，请修改密码。', '초기 비밀번호를 그대로 사용 중입니다. 다른 사람이 접근하지 못하도록 변경하세요.', 'Bạn vẫn đang dùng mật khẩu mặc định. Hãy đổi mật khẩu để bảo vệ dữ liệu.'],
+    'volatile' => ['変更したパスワードが一時フォルダーに保存されています。消えると初期パスワードに戻るので、保存先を指定してください。', 'Your changed password is stored in a temporary folder. If that folder is cleared, the default password comes back, so please set a permanent location.', '更改后的密码保存在临时文件夹中，一旦被清除就会恢复为初始密码。请指定永久的保存位置。', '변경한 비밀번호가 임시 폴더에 저장되어 있습니다. 지워지면 초기 비밀번호로 돌아가므로 저장 위치를 지정하세요.', 'Mật khẩu đã đổi đang nằm trong thư mục tạm. Nếu thư mục này bị xóa, mật khẩu mặc định sẽ có hiệu lực trở lại, vì vậy hãy chỉ định nơi lưu cố định.'],
 
     // 一覧
     'home' => ['ホーム', 'Home', '主目录', '홈', 'Thư mục chính'],
@@ -3549,6 +3681,9 @@ const TEXT = [
     'e_bad_password' => ['現在のパスワードが違います。', 'The current password is wrong.', '当前密码错误。', '현재 비밀번호가 올바르지 않습니다.', 'Mật khẩu hiện tại không đúng.'],
     'e_mismatch' => ['新しいパスワードが一致しません。', 'The new passwords do not match.', '两次输入的新密码不一致。', '새 비밀번호가 일치하지 않습니다.', 'Mật khẩu mới không khớp.'],
     'e_io' => ['サーバーでファイルを扱えませんでした。', 'The server could not handle the file.', '服务器无法处理该文件。', '서버에서 파일을 처리할 수 없습니다.', 'Máy chủ không xử lý được tệp.'],
+    'e_data_dir' => ['設定などの保存先（{place}）を PHP が読み書きできません。フォルダーがあること、所有者が PHP を動かしているユーザーであること、パーミッションが 700 であることを確認してください。', 'PHP cannot read and write its data folder ({place}). Check that the folder exists, that it belongs to the user running PHP, and that its permissions are 700.', 'PHP 无法读写数据文件夹（{place}）。请确认该文件夹存在、所有者是运行 PHP 的用户，并且权限为 700。', 'PHP가 데이터 폴더({place})를 읽고 쓸 수 없습니다. 폴더가 있는지, 소유자가 PHP를 실행하는 사용자인지, 권한이 700인지 확인하세요.', 'PHP không thể đọc và ghi thư mục dữ liệu ({place}). Hãy kiểm tra xem thư mục có tồn tại, có thuộc về người dùng chạy PHP và có quyền 700 hay không.'],
+    'e_no_storage' => ['変更を保存できる場所がサーバーにありません。PHP を動かしているユーザー（{user}）が書き込めるフォルダーを作り、{file} の DATA_DIR に指定してください。', 'This server has no place to keep changes. Create a folder that the user running PHP ({user}) can write to, and set it as DATA_DIR in {file}.', '服务器上没有可以保存更改的位置。请创建一个运行 PHP 的用户（{user}）可以写入的文件夹，并在 {file} 的 DATA_DIR 中指定。', '변경한 내용을 저장할 곳이 서버에 없습니다. PHP를 실행하는 사용자({user})가 쓸 수 있는 폴더를 만들고 {file}의 DATA_DIR에 지정하세요.', 'Máy chủ không có nơi để lưu thay đổi. Hãy tạo một thư mục mà người dùng chạy PHP ({user}) có thể ghi, rồi đặt thư mục đó làm DATA_DIR trong {file}.'],
+    'edit_password' => ['パスワードだけなら、同じファイルの LOGIN_PASSWORD を書き換えても変更できます。', 'To change only the password, you can also edit LOGIN_PASSWORD in the same file.', '如果只想更改密码，也可以修改同一文件中的 LOGIN_PASSWORD。', '비밀번호만 바꾸려면 같은 파일의 LOGIN_PASSWORD를 수정해도 됩니다.', 'Nếu chỉ cần đổi mật khẩu, bạn cũng có thể sửa LOGIN_PASSWORD trong cùng tệp đó.'],
     'e_server' => ['サーバーでエラーが発生しました。({message})', 'The server reported an error. ({message})', '服务器发生错误。（{message}）', '서버에서 오류가 발생했습니다. ({message})', 'Máy chủ gặp lỗi. ({message})'],
     'e_http' => ['サーバーから正しい応答がありません。({message})', 'Unexpected response from the server. ({message})', '服务器响应异常。（{message}）', '서버 응답이 올바르지 않습니다. ({message})', 'Phản hồi không hợp lệ từ máy chủ. ({message})'],
     'e_network' => ['サーバーに接続できません。', 'Cannot reach the server.', '无法连接服务器。', '서버에 연결할 수 없습니다.', 'Không thể kết nối tới máy chủ.'],
@@ -3985,7 +4120,7 @@ function app_page(string $path): never
     $limits = array_filter([CHUNK_MAX, ini_bytes('upload_max_filesize'), ini_bytes('post_max_size') - 65536], static fn(int $n): bool => $n > 0);
     $boot = [
         'app' => APP_NAME, 'csrf' => $_SESSION['csrf'], 'user' => login_user(), 'lang' => LANGS[lang()][1], 'root' => map(full('')),
-        'list' => $list, 'open' => $open, 'error' => $error, 'settings' => public_settings(), 'weak' => uses_default_password(),
+        'list' => $list, 'open' => $open, 'error' => $error, 'settings' => public_settings(), 'weak' => uses_default_password(), 'noStorage' => no_storage(), 'script' => script_name(),
         'chunk' => max(65536, min($limits)), 'editMax' => EDIT_MAX, 'previewMin' => PREVIEW_MIN, 'text' => strings(),
     ];
     if ($open !== null && ($image = first_image($open)) !== null) {      // スクリプトの実行を待たずに読み込みを始める
@@ -4010,6 +4145,7 @@ function app_page(string $path): never
         $disk = '<div class="disk"><meter min="0" max="100" high="90" value="' . round($used / $total * 100) . '" aria-label="' . $t('disk') . '"></meter>'
             . h(strtr(tr('disk_used'), ['{used}' => $gb($used), '{total}' => $gb($total)])) . '</div>';
     }
+    $notice = password_notice();
     $sort = static fn(string $key): string => "<div role=\"columnheader\" class=\"c-$key\" aria-sort=\"none\"><button type=\"button\" data-sort=\"$key\">{$t("c_$key")}" . icon('up') . '</button></div>';
 
     html('app', '<div class="app">
@@ -4025,7 +4161,7 @@ function app_page(string $path): never
 ' . $disk . '
 </nav>
 <main>
-<div id="weak" class="notice"' . (uses_default_password() ? '' : ' hidden') . '>' . icon('alert') . '<p>' . $t('weak') . '</p><button type="button" class="btn text" data-act="password">' . $t('change') . '</button></div>
+<div id="weak" class="notice"' . ($notice === '' ? ' hidden' : '') . '>' . icon('alert') . '<p>' . $t($notice ?: 'weak') . '</p><button type="button" class="btn text" data-act="password">' . $t($notice === 'volatile' ? 'a_info' : 'change') . '</button></div>
 <div class="top">
 <nav id="crumbs" aria-label="' . $t('location') . '"></nav>
 <div class="tools">' . $button('sort', 'sort') . $button('view', 'grid') . $button('info', 'info', 'ib pc') . '</div>
@@ -7068,6 +7204,9 @@ async function settingsDialog() {
 }
 
 async function passwordDialog() {
+  if (boot.noStorage) {        // 入力してもらっても保存できないので、直し方だけを出す
+    return dialog({ title: t('a_password'), body: [el('p', {}, t('e_no_storage', boot.noStorage)), boot.noStorage.edit && el('p', {}, t('edit_password'))] });
+  }
   const field = (name, label, type, autocomplete, extra = {}) => el('label', { class: 'field' }, label, el('input', { name, type, autocomplete, required: true, ...extra }));
   const r = await dialog({
     title: t('a_password'), ok: t('change'),
@@ -7115,7 +7254,8 @@ function apiSamples() {
   const quote = (s) => (/^[\w.:@-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`);
   const enc = (s) => encodeURIComponent(s).replace(/%2F/g, '/').replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16));   // 引用符の中で意味を持つ文字も残さない
   const at = (file) => joinPath(now.path, file);
-  const url = (action, query = {}) => `${BASE}?api=${action}` + Object.entries(query).map(([k, v]) => `&${k}=${enc(v)}`).join('');
+  const api = BASE.endsWith('/') ? BASE + boot.script : BASE;
+  const url = (action, query = {}) => `${api}?api=${action}` + Object.entries(query).map(([k, v]) => `&${k}=${enc(v)}`).join('');
   const form = (body) => Object.entries(body).flatMap(([k, v]) => (Array.isArray(v) ? v.map((x) => `${k}[]=${enc(x)}`) : [`${k}=${enc(String(v))}`]));
 
   // [見出し, 操作, メソッド, 引数]
@@ -7153,32 +7293,36 @@ function apiSamples() {
   const file = url('download', { path: at('photo.jpg') });
   const dir = url('upload', { path: now.path });
   const pair = [at('photo.jpg'), at('new')];
+  // 途中から再開する例では、更新日時も送る。名前と大きさだけだと、中断した後に中身を変えたファイルが、前の続きとしてつながってしまう。
+  // 最初の問い合わせに失敗したら止める。パスワードを間違えたまま繰り返すと、ログインを制限されてしまう
+  const resume = (ask, send) => `F=big.mp4; S=$(($(wc -c < $F))); URL="${big}&total=$S&mtime=$(date -r $F +%s)"\noffset() { sed -n 's/.*"offset": *\\([0-9]*\\).*/\\1/p'; }\nN=$(${ask} "$URL" | offset)\n`
+    + `while [ "\${N:?login or connection failed}" -lt $S ]; do\n  ${send}\n  [ "$M" ] && N=$M || sleep 3\ndone`;
   const special = {
     curl: [
       ['api_upload', `${curl} -T photo.jpg "${put}"`],
       ['api_multipart', `${curl} -F "file[]=@a.jpg" -F "file[]=@b.jpg" "${dir}"`],
-      ['api_resume', `F=big.mp4; S=$(($(wc -c < $F))); URL="${big}&total=$S"\noffset() { sed -n 's/.*"offset": *\\([0-9]*\\).*/\\1/p'; }\nN=$(${curl} -s "$URL" | offset)\nwhile [ "\${N:-0}" -lt $S ]; do\n  M=$(tail -c +$((N + 1)) $F | head -c 8388608 | ${curl} -s -X PUT -H "Content-Type: application/octet-stream" --data-binary @- "$URL&offset=$N" | offset)\n  [ "$M" ] && N=$M || sleep 3\ndone`],
+      ['api_resume', resume(`${curl} -s`, `M=$(tail -c +$((N + 1)) $F | head -c 8388608 | ${curl} -s -X PUT -H "Content-Type: application/octet-stream" --data-binary @- "$URL&offset=$N" | offset)`)],
       ['api_download', `${curl} -C - -o photo.jpg "${file}"`],
       ['api_download_zip', `${curl} -o files.zip ${form({ paths: pair }).map((f) => `-d "${f}"`).join(' ')} "${url('download')}"`],
     ],
     wget: [
       ['api_upload', `${wget} --method=PUT --body-file=photo.jpg "${put}"`],
       ['api_multipart', `for f in *.jpg; do ${wget} --method=PUT --body-file="$f" "${url('upload', { path: '' })}${now.path && enc(now.path) + '/'}$f"; done`],
-      ['api_resume', `F=big.mp4; URL="${big}&total=$(($(wc -c < $F)))"\nsplit -b 8m $F $F.part.; N=0\nfor p in $F.part.*; do ${wget} --method=PUT --body-file=$p "$URL&offset=$N"; N=$((N + $(wc -c < $p))); rm $p; done`],
+      ['api_resume', resume(wget, `tail -c +$((N + 1)) $F | head -c 8388608 > $F.part\n  M=$(${wget} --content-on-error --method=PUT --body-file=$F.part "$URL&offset=$N" | offset)`) + '; rm -f $F.part'],
       ['api_download', `${wget.replace('-qO- ', '-c -O photo.jpg ')} "${file}"`],
       ['api_download_zip', `${wget.replace('-qO- ', '-O files.zip ')} --post-data="${form({ paths: pair }).join('&')}" "${url('download')}"`],
     ],
     powershell: [
       ['api_upload', `${ps}${iwr} -Method Put -InFile photo.jpg "${put}"`],
       ['api_multipart', `${ps}# PowerShell 7+\n${iwr} -Method Post -Form @{ 'file[]' = Get-Item a.jpg, b.jpg } "${dir}"`],
-      ['api_resume', `${ps}$f = [IO.File]::OpenRead((Resolve-Path big.mp4)); $url = "${big}&total=$($f.Length)"\n$n = (Invoke-RestMethod -Headers $h $url).offset\nwhile ($n -lt $f.Length) {\n  $b = New-Object byte[] ([Math]::Min(8MB, $f.Length - $n))\n  [void]$f.Seek($n, 'Begin'); [void]$f.Read($b, 0, $b.Length)\n  $n = (Invoke-RestMethod -Headers $h -Method Put -Body $b "$url&offset=$n").offset\n}\n$f.Close()`],
+      ['api_resume', `${ps}$f = [IO.File]::OpenRead((Resolve-Path big.mp4)); $url = "${big}&total=$($f.Length)&mtime=$(([DateTimeOffset](Get-Item big.mp4).LastWriteTimeUtc).ToUnixTimeSeconds())"\n$n = (Invoke-RestMethod -Headers $h $url).offset\nwhile ($n -lt $f.Length) {\n  $b = New-Object byte[] ([Math]::Min(8MB, $f.Length - $n))\n  [void]$f.Seek($n, 'Begin'); [void]$f.Read($b, 0, $b.Length)\n  try { $n = (Invoke-RestMethod -Headers $h -Method Put -Body $b "$url&offset=$n").offset } catch { $_; break }\n}\n$f.Close()`],
       ['api_download', `${ps}${iwr} -OutFile photo.jpg "${file}"`],
       ['api_download_zip', `${ps}${iwr} -Method Post -ContentType 'application/json; charset=utf-8' -Body '${JSON.stringify({ paths: pair }).replace(/'/g, "''")}' -OutFile files.zip "${url('download')}"`],
     ],
     fetch: [
       ['api_upload', `${js}const [file] = document.querySelector('input[type=file]').files;\nconst res = await fetch('${put}', { method: 'PUT', headers, body: file });\nconsole.log(await res.json());`],
       ['api_multipart', `${js}const body = new FormData();\nfor (const file of document.querySelector('input[type=file]').files) body.append('file[]', file);\nconst res = await fetch('${dir}', { method: 'POST', headers, body });\nconsole.log(await res.json());`],
-      ['api_resume', `${js}const [file] = document.querySelector('input[type=file]').files;\nconst url = \`${big}&total=\${file.size}\`;\nlet { offset } = await (await fetch(url, { headers })).json();\nwhile (offset < file.size) {\n  const body = file.slice(offset, offset + 8 * 1024 * 1024);\n  ({ offset } = await (await fetch(\`\${url}&offset=\${offset}\`, { method: 'PUT', headers, body })).json());\n}`],
+      ['api_resume', `${js}const [file] = document.querySelector('input[type=file]').files;\nconst url = \`${big}&total=\${file.size}&mtime=\${Math.floor(file.lastModified / 1000)}\`;\nlet { offset } = await (await fetch(url, { headers })).json();\nwhile (offset < file.size) {\n  const body = file.slice(offset, offset + 8 * 1024 * 1024);\n  ({ offset } = await (await fetch(\`\${url}&offset=\${offset}\`, { method: 'PUT', headers, body })).json());\n}`],
       ['api_download', `${js}const res = await fetch('${file}', { headers });\nconst blob = await res.blob();`],
       ['api_download_zip', `${js}const res = await fetch('${url('download')}', {\n  method: 'POST',\n  headers: { ...headers, 'Content-Type': 'application/json' },\n  body: JSON.stringify(${JSON.stringify({ paths: pair })}),\n});\nconst blob = await res.blob();`],
     ],
@@ -7276,7 +7420,7 @@ function main(): void
     http_response_code($status);
     header('Content-Type: text/plain; charset=utf-8');
     header('Cache-Control: no-store');
-    send_body($error['message'] . "\n");
+    send_body(error_text($error) . "\n");
 }
 
 main();
