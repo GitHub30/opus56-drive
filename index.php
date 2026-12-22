@@ -2840,6 +2840,11 @@ function api_upload(): never
     $errors = [];
     $done = [];
 
+    // Apache は上限 (LimitRequestBody。既定 1 GiB) を超えた本文を捨て、長さ 0 と伝えてくる。空のファイルを作って「成功」と答えない
+    $claimed = $_SERVER['HOMEDRIVE_LENGTH'] ?? $_SERVER['REDIRECT_HOMEDRIVE_LENGTH'] ?? '';
+    if ($length === 0 && ctype_digit((string) $claimed) && (int) $claimed > 0) {
+        fail(413, 'too_large', 'The web server discarded the body because it is too large for one request. Nothing was saved. Send it in chunks with "offset" and "total".');
+    }
     if ($multipart && !$files) {
         $max = ini_bytes('post_max_size');
         fail($max > 0 && $length > $max ? 413 : 400, $length > $max ? 'too_large' : 'bad_request', $length > $max
@@ -3140,6 +3145,8 @@ function htaccess_block(): string
         # Pass Basic authentication to PHP running as CGI/FastCGI
         <IfModule mod_setenvif.c>
         SetEnvIf Authorization "(.+)" HTTP_AUTHORIZATION=$1
+        # Apache drops bodies over LimitRequestBody (1 GiB by default) and reports length 0; tell PHP the real length
+        SetEnvIf Content-Length "^(\d+)$" HOMEDRIVE_LENGTH=$1
         # Apache 2.4.59+ discards Content-Length from FastCGI; keep it for downloads so that progress is shown
         SetEnvIfExpr "%{QUERY_STRING} =~ /(^|&)api=(download|raw)(&|$)/" ap_trust_cgilike_cl=1
         </IfModule>
@@ -5743,6 +5750,7 @@ async function sendFile(u) {
           throw new DOMException('', 'AbortError');
         }
       }
+      up.last[1] += status.offset - u.sent;                  // 届いていた分を、今回の速度に数えない
       u.sent = status.offset;
       for (;;) {
         size = Math.min(up.chunk, file.size - u.sent);
@@ -7127,7 +7135,7 @@ function apiSamples() {
     curl: [
       ['api_upload', `${curl} -T photo.jpg "${put}"`],
       ['api_multipart', `${curl} -F "file[]=@a.jpg" -F "file[]=@b.jpg" "${dir}"`],
-      ['api_resume', `F=big.mp4; URL="${big}"\nuntil ${curl} -fsS -C "$(${curl} -s "$URL&total=$(($(wc -c < $F)))" | sed -n 's/.*"offset": *\\([0-9]*\\).*/\\1/p')" -T $F "$URL"; do sleep 3; done`],
+      ['api_resume', `F=big.mp4; S=$(($(wc -c < $F))); URL="${big}&total=$S"\noffset() { sed -n 's/.*"offset": *\\([0-9]*\\).*/\\1/p'; }\nN=$(${curl} -s "$URL" | offset)\nwhile [ "\${N:-0}" -lt $S ]; do\n  M=$(tail -c +$((N + 1)) $F | head -c 8388608 | ${curl} -s -X PUT -H "Content-Type: application/octet-stream" --data-binary @- "$URL&offset=$N" | offset)\n  [ "$M" ] && N=$M || sleep 3\ndone`],
       ['api_download', `${curl} -C - -o photo.jpg "${file}"`],
       ['api_download_zip', `${curl} -o files.zip ${form({ paths: pair }).map((f) => `-d "${f}"`).join(' ')} "${url('download')}"`],
     ],
