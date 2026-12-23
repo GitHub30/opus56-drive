@@ -3525,6 +3525,12 @@ const TEXT = [
     'uploads' => ['アップロード', 'Uploads', '上传', '업로드', 'Tải lên'],
     'uploaded' => ['{n} 件をアップロードしました', 'Uploaded {n} file(s)', '已上传 {n} 个文件', '파일 {n}개를 업로드했습니다', 'Đã tải lên {n} tệp'],
     'pause' => ['一時停止', 'Pause', '暂停', '일시정지', 'Tạm dừng'],
+    'paused' => ['一時停止中', 'Paused', '已暂停', '일시정지됨', 'Đã tạm dừng'],
+    'time_left' => ['残り約 {time}', 'About {time} left', '剩余约 {time}', '약 {time} 남음', 'Còn khoảng {time}'],
+    'hours' => ['{n} 時間', '{n} hr', '{n} 小时', '{n}시간', '{n} giờ'],
+    'minutes' => ['{n} 分', '{n} min', '{n} 分钟', '{n}분', '{n} phút'],
+    'seconds' => ['{n} 秒', '{n} sec', '{n} 秒', '{n}초', '{n} giây'],
+    'estimating' => ['残り時間を計算中…', 'Estimating time left…', '正在估算剩余时间…', '남은 시간 계산 중…', 'Đang ước tính thời gian…'],
     'resume' => ['再開', 'Resume', '继续', '재개', 'Tiếp tục'],
     'fold' => ['最小化', 'Minimize', '最小化', '최소화', 'Thu gọn'],
     'retry' => ['もう一度送る', 'Retry', '重试', '다시 시도', 'Thử lại'],
@@ -4460,12 +4466,12 @@ progress::-webkit-progress-value { background: var(--main); }
 progress::-moz-progress-bar { background: var(--main); }
 #uploads { position: fixed; right: 24px; bottom: calc(16px + env(safe-area-inset-bottom)); z-index: 6; display: flex; flex-direction: column; width: min(400px, calc(100vw - 32px)); max-height: min(420px, 60dvh); border-radius: 16px; background: var(--raised); box-shadow: var(--shadow); overflow: hidden; }
 #uploads header { display: flex; align-items: center; padding: 6px 6px 6px 16px; background: var(--field); }
-#uploads header h2 { flex: 1; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#uploads header h2 { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #uploads > progress { width: 100%; height: 3px; border-radius: 0; flex: none; }
 #uploads ul { overflow: auto; overscroll-behavior: contain; }
 #uploads li { display: flex; align-items: center; gap: 12px; padding: 6px 6px 6px 16px; border-bottom: 1px solid var(--line); }
-#uploads li .label { flex: 1; }
-#uploads li .note { display: block; }
+#uploads .label { flex: 1; }
+#uploads .note { display: block; }
 #uploads li progress { display: block; width: 100%; margin: 4px 0 2px; }
 #uploads li.bad .note { color: var(--bad); white-space: normal; }
 #uploads li.done .pic::after { content: ""; position: absolute; inset: 0; border: 2px solid var(--good); border-radius: 6px; }
@@ -5751,7 +5757,8 @@ const attemptQuietly = (fn) => fn().catch(() => {});
 
 const PARALLEL = 3;
 const MAX_ROWS = 100;
-const up = { list: [], chunk: boot.chunk, limit: boot.chunk, proven: 0, running: 0, paused: false, speed: 0, last: [0, 0], painting: 0 };
+const FILE_COST = 200000;                                    // 残り時間の見積もりでは、1ファイルごとの通信の往復などを、これだけのデータを送る手間とみなす
+const up = { list: [], chunk: boot.chunk, limit: boot.chunk, proven: 0, running: 0, paused: false, painting: 0, timer: 0 };
 const panel = $('#uploads');
 
 function chooseFiles(folder) {
@@ -5818,11 +5825,18 @@ function startUploads() {
     if (!next) break;
     runUpload(next);
   }
+  if (up.running && !up.timer) {
+    // moved と ended は前回測った後に送った量と終わった数、idle は何も送れていない秒数、time・bytes・work は平均を取るための合計、left は表示する残り秒数
+    Object.assign(up, { tick: performance.now(), moved: 0, ended: 0, idle: 15, time: 0, bytes: 0, work: 0, speed: 0, left: 0 });
+    up.timer = setInterval(measure, 1000);
+  }
   paintTotal();
   if (up.running) {                                          // 送っている間は、画面が消えて通信が止まらないようにする
     up.wake ??= navigator.wakeLock?.request('screen').catch(() => null);
     return;
   }
+  clearInterval(up.timer);
+  up.timer = 0;
   up.wake?.then((lock) => lock?.release());
   up.wake = null;
   if (!up.paused && up.list.length) finishUploads();
@@ -5847,6 +5861,7 @@ async function runUpload(u) {
     } else {
       u.state = 'skip';
     }
+    up.ended++;
   } catch (e) {
     if (e.name === 'AbortError') {
       u.state = u.cancelled ? 'cancel' : 'wait';
@@ -5894,13 +5909,12 @@ async function sendFile(u) {
           throw new DOMException('', 'AbortError');
         }
       }
-      up.last[1] += status.offset - u.sent;                  // 届いていた分を、今回の速度に数えない
-      u.sent = status.offset;
+      u.sent = status.offset;                                // 前回までに届いていた分は、今回の速さに数えない
       for (;;) {
         size = Math.min(up.chunk, file.size - u.sent);
         last = u.sent + size >= file.size;
         const r = await sendChunk(u, size, { ...key, offset: u.sent, conflict: batch.conflict === 'cancel' ? 'error' : batch.conflict, retry: failures ? '1' : '' });
-        u.sent = r.offset;
+        advance(u, r.offset);
         failures = 0;
         tune(size, true);
         if (r.done) return r.skipped ? null : r.items[0];
@@ -5927,6 +5941,12 @@ async function sendFile(u) {
   }
 }
 
+/** u の送り終えた位置を進め、速さを測るために送った量を数える */
+function advance(u, offset) {
+  up.moved += offset - u.sent;
+  u.sent = offset;
+}
+
 function sendChunk(u, size, fields) {
   const blob = u.file.slice(fields.offset, fields.offset + size);
   const body = new FormData();
@@ -5938,7 +5958,7 @@ function sendChunk(u, size, fields) {
     xhr.open('POST', apiUrl('upload'));
     for (const [name, value] of Object.entries(headers())) xhr.setRequestHeader(name, value);
     xhr.responseType = 'json';
-    xhr.upload.onprogress = (e) => { u.sent = fields.offset + Math.min(e.loaded, blob.size); paintSoon(u); };
+    xhr.upload.onprogress = (e) => { advance(u, fields.offset + Math.min(e.loaded, blob.size)); paintSoon(u); };
     xhr.onload = () => {
       if (xhr.response?.ok) resolve(xhr.response);
       else reject(new ApiError(xhr.response?.error ?? { code: 'http', message: 'HTTP ' + xhr.status }, xhr.status));
@@ -5970,6 +5990,37 @@ function finishUploads() {
   }
 }
 
+/** 1秒ごとに速さを測り、残り時間を見積もる。新しい結果ほど重く見る */
+function measure() {
+  const clock = performance.now();
+  const seconds = (clock - up.tick) / 1000;
+  const work = up.moved + up.ended * FILE_COST;
+  const idle = work > 0 && seconds < 15 ? 0 : up.idle + seconds;
+  // 通信が途切れたときやスリープの後は測り直す。送り始めの1回は、送信バッファーに入っただけの分も含むので使わない
+  if (up.idle >= 15 || idle >= 15) {
+    up.time = up.bytes = up.work = 0;
+  } else {
+    const fade = Math.exp(-seconds / 15);
+    up.time = up.time * fade + seconds;
+    up.bytes = up.bytes * fade + up.moved;
+    up.work = up.work * fade + work;
+  }
+  const rest = up.list.filter((u) => u.state === 'run' || u.state === 'wait').reduce((sum, u) => sum + u.file.size - u.sent + FILE_COST, 0);
+  const left = up.time > 1.5 && up.work > 0 ? rest / up.work * up.time : 0;
+  if (left < up.left || left > up.left * 1.2) up.left = left;   // 少し延びただけなら変えず、数字が行ったり来たりしないようにする
+  Object.assign(up, { tick: clock, moved: 0, ended: 0, idle, speed: up.bytes > 0 ? up.bytes / up.time : 0 });
+  paintTotal();
+}
+
+/** 残り時間。細かい数字を出しても当たらないので、長いほど大まかにする */
+function formatLeft(seconds) {
+  if (seconds <= 55) return t('seconds', { n: Math.max(5, Math.ceil(seconds / 5) * 5) });
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return t('minutes', { n: minutes });
+  const tens = Math.round(minutes / 10);
+  return t('hours', { n: Math.floor(tens / 6) }) + (tens % 6 ? ' ' + t('minutes', { n: tens % 6 * 10 }) : '');
+}
+
 /* ---- アップロード状況の表示 ---- */
 
 function buildPanel() {
@@ -5978,7 +6029,7 @@ function buildPanel() {
   panel.classList.remove('min');
   panel.replaceChildren(
     el('header', {},
-      el('h2', { 'aria-live': 'off' }, t('uploads')),
+      el('div', { class: 'label' }, el('h2', { 'aria-live': 'off' }, t('uploads')), el('span', { class: 'note' })),
       iconButton('pause', t('pause'), (e) => {
         up.paused = !up.paused;
         const button = e.currentTarget;
@@ -5986,7 +6037,7 @@ function buildPanel() {
         button.title = t(up.paused ? 'resume' : 'pause');
         button.setAttribute('aria-label', button.title);
         if (up.paused) up.list.forEach((u) => u.state === 'run' && u.controller.abort());
-        else startUploads();
+        startUploads();
       }),
       iconButton('down', t('fold'), () => panel.classList.toggle('min'), { class: 'ib fold' }),
       iconButton('x', t('close'), attempt(async () => {
@@ -6043,14 +6094,10 @@ function paintTotal() {
   const active = up.list.filter((u) => u.state !== 'cancel');
   const total = active.reduce((sum, u) => sum + u.file.size, 0);
   const sent = active.reduce((sum, u) => sum + (u.state === 'done' || u.state === 'skip' ? u.file.size : u.sent), 0);
-  const time = performance.now();
-  if (time - up.last[0] > 1000) {
-    up.speed = up.last[0] ? Math.max(0, (sent - up.last[1]) / (time - up.last[0]) * 1000) : 0;
-    up.last = [time, sent];
-  }
   const done = active.filter((u) => u.state === 'done' || u.state === 'skip').length;
   $('progress', panel).value = total ? sent / total : done / (active.length || 1);
   $('h2', panel).textContent = `${done} / ${active.length} · ${Math.floor(total ? sent / total * 100 : 0)}%` + (up.speed && up.running ? ` · ${formatSize(up.speed)}/s` : '');
+  $('header .note', panel).textContent = up.paused ? t('paused') : !up.running ? '' : up.left ? t('time_left', { time: formatLeft(up.left) }) : t('estimating');
 }
 
 /* ---- ファイルを開く・閉じる ---- */
