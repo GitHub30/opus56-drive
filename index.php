@@ -3459,6 +3459,8 @@ const TEXT = [
     'a_download' => ['ダウンロード', 'Download', '下载', '다운로드', 'Tải xuống'],
     'a_public_url' => ['公開URLをコピー', 'Copy public URL', '复制公开网址', '공개 URL 복사', 'Sao chép URL công khai'],
     'a_share_url' => ['共有URLをコピー', 'Copy share URL', '复制共享网址', '공유 URL 복사', 'Sao chép URL chia sẻ'],
+    'a_file_name' => ['ファイル名をコピー', 'Copy file name', '复制文件名', '파일 이름 복사', 'Sao chép tên tệp'],
+    'a_dir_name' => ['フォルダー名をコピー', 'Copy folder name', '复制文件夹名', '폴더 이름 복사', 'Sao chép tên thư mục'],
     'a_rel_path' => ['相対パスをコピー', 'Copy relative path', '复制相对路径', '상대 경로 복사', 'Sao chép đường dẫn tương đối'],
     'a_abs_path' => ['絶対パスをコピー', 'Copy absolute path', '复制绝对路径', '절대 경로 복사', 'Sao chép đường dẫn tuyệt đối'],
     'a_copy' => ['コピー', 'Copy', '复制', '복사', 'Sao chép'],
@@ -3874,6 +3876,7 @@ const ICONS = [
     'alert' => '<circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/>',
     'key' => '<path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/>',
     'move' => '<path d="M2 13h8"/><path d="M2 9V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-1"/><path d="m7 16 3-3-3-3"/>',
+    'name' => '<path d="M12 4v16"/><path d="M4 7V5a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v2"/><path d="M9 20h6"/>',
     'path' => '<path d="M9 5h8.5a1 1 0 0 1 0 7h-11a1 1 0 0 0 0 7H15"/><circle cx="18" cy="19" r="3"/><circle cx="6" cy="5" r="3"/>',
     'root' => '<path d="M22 2 2 22"/>',
     'file' => '<path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/>',
@@ -5405,7 +5408,7 @@ const copyLines = (s, fn) => copyText(s.map(fn).join('\n'));
 
 /**
  * 画面でできる操作。メニュー・ツールバー・キーボードのどこから呼んでも同じ処理になる。
- * icon: アイコン, key: ショートカット, when: 実行できる条件, run: 処理 (引数は対象の項目)
+ * icon: アイコン, key: ショートカット, when: 実行できる条件, run: 処理 (引数は対象の項目), label: メニューの文言を対象によって変えるときの、文言の名前
  */
 const ACTIONS = {
   open: { icon: 'eye', key: 'Enter', when: one, run: ([i]) => openItem(i) },
@@ -5414,6 +5417,8 @@ const ACTIONS = {
   download: { icon: 'download', key: 'D', when: some, run: download },
   public_url: { icon: 'globe', key: 'Shift+L', when: (s) => some(s) && s.every((i) => i.url), run: (s) => copyLines(s, (i) => i.url) },
   share_url: { icon: 'link', key: 'L', when: some, run: (s) => copyLines(s, (i) => shareUrl(i.path)) },
+  file_name: { icon: 'name', key: 'Shift+N', when: (s) => some(s) && s.every((i) => i.path), run: (s) => copyLines(s, (i) => i.name),
+    label: (s) => (s.every((i) => i.type === 'dir') ? 'dir_name' : 'file_name') },
   rel_path: { icon: 'path', key: 'Shift+P', when: some, run: (s) => copyLines(s, (i) => i.path || '.') },
   abs_path: { icon: 'root', key: 'Shift+A', when: some, run: (s) => copyLines(s, (i) => boot.root + (i.path && '/' + i.path)) },
   copy: { icon: 'copy', key: 'Ctrl+C', when: some, run: (s) => hold('copy', s) },
@@ -5462,11 +5467,11 @@ const runAction = (name, items, from) => attempt(ACTIONS[name].run)(items, from)
 /** 操作名の並びから、今使えるものだけのメニュー項目を作る (null は区切り線) */
 function menuOf(names, items) {
   const list = names.filter((n) => n === null || canRun(n, items))
-    .map((n) => n && { name: n, icon: ACTIONS[n].icon, key: ACTIONS[n].key, bad: ACTIONS[n].bad, label: t('a_' + n), run: () => runAction(n, items) });
+    .map((n) => n && { name: n, icon: ACTIONS[n].icon, key: ACTIONS[n].key, bad: ACTIONS[n].bad, label: t('a_' + (ACTIONS[n].label?.(items) ?? n)), run: () => runAction(n, items) });
   return list.filter((m, i) => m || (i > 0 && list[i - 1]));
 }
 
-const COPY_MENU = ['public_url', 'share_url', 'rel_path', 'abs_path'];
+const COPY_MENU = ['public_url', 'share_url', 'file_name', 'rel_path', 'abs_path'];
 function openItemMenu(at, first = []) {
   const items = pickedItems();
   openMenu(menuOf([...first, 'open', 'new_tab', 'edit', 'download', null, ...COPY_MENU, null, 'copy', 'cut', 'copy_to', 'move_to', null,
