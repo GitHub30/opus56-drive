@@ -4491,7 +4491,8 @@ dialog.full[open] { display: flex; flex-direction: column; }
 .stage.pan { touch-action: none; cursor: zoom-in; }
 .stage.pan.big { cursor: grab; }
 .stage.pan.big:active { cursor: grabbing; }
-.stage > img { max-width: 100%; max-height: 100%; user-select: none; -webkit-user-drag: none; will-change: transform; }
+.stage > img { max-width: 100%; max-height: 100%; user-select: none; -webkit-user-drag: none; }   /* will-change は付けない。Safari などで、拡大した画像がぼやけたり、メモリーが足りなくなったりする */
+.stage > img.placed { position: absolute; top: 0; left: 0; max-width: none; max-height: none; }
 .stage > img.alpha { background: repeating-conic-gradient(#fff 0 25%, #e3e5e8 0 50%) 0 0 / 20px 20px; }
 .stage > video { width: 100%; height: 100%; }
 .stage > iframe { width: 100%; height: 100%; border: 0; background: #fff; color-scheme: light; }
@@ -4507,7 +4508,7 @@ dialog.full[open] { display: flex; flex-direction: column; }
 .nav.next { right: 12px; }
 .zoom { position: absolute; left: 50%; bottom: calc(16px + env(safe-area-inset-bottom)); translate: -50% 0; z-index: 2; display: flex; align-items: center; border-radius: 22px; padding: 2px; background: #000b; }
 .zoom .ib { color: #fff; }
-.zoom output { min-width: 56px; text-align: center; font-variant-numeric: tabular-nums; }
+.zoom output { min-width: 78px; text-align: center; font-variant-numeric: tabular-nums; }
 .editor { background: var(--card); --size: 13px; --lh: 20px; }
 .code { position: relative; flex: 1; min-height: 0; display: flex; overflow: hidden; border-block: 1px solid var(--line); font: var(--size) / var(--lh) var(--mono); tab-size: 4; font-variant-ligatures: none; }
 .code .nums { position: relative; flex: none; padding-right: 10px; overflow: hidden; background: light-dark(#f5f7fa, #15181b); color: var(--sub); text-align: right; user-select: none; }
@@ -6242,8 +6243,11 @@ const streams = (raw, media, item) => [
   },
 ];
 
-/** 候補を順に試し、読み込めたものを使う。公開URL が実際には使えない設定でも表示できる */
-function loadFrom(media, item, failed) {
+/**
+ * 候補を順に試し、読み込めたものを使う。公開URL が実際には使えない設定でも表示できる。
+ * media を画面に付けずに読み込むときは、表示中かどうかの目印に、画面に付けてある要素を shown に渡す
+ */
+function loadFrom(media, item, failed, shown = media) {
   const list = sourcesOf(item);
   const isImage = media.tagName === 'IMG';
   const direct = list.length - 1;
@@ -6252,7 +6256,7 @@ function loadFrom(media, item, failed) {
   let timer = 0;
   const next = async () => {
     clearTimeout(timer);
-    if (i >= 0 && !media.isConnected) return;        // もう別のファイルを見ている
+    if (i >= 0 && !shown.isConnected) return;        // もう別のファイルを見ている
     if (++i >= list.length) { failed(); return; }
     const source = typeof list[i] === 'string' ? list[i] : await list[i]().catch(() => '');
     if (!source) { next(); return; }                 // この環境では使わない候補
@@ -6374,15 +6378,21 @@ function showMedia(stage, item, kind, ended, failed) {
 
 function showImage(stage, item, step, failed, ready) {
   const img = el('img', { alt: item.name, draggable: 'false' });
-  const percent = el('output', {});
+  const percent = el('output', {}, t('loading'));            // 元の画像を読み込んだら倍率に変わる
   const vector = extOf(item.name) === 'svg';
   const zoom = makeZoom(stage, img, percent, step);
   const useThumb = item.thumb && item.size > boot.previewMin;
   img.hidden = vector || useThumb;                           // 読み込み後に拡大して表示するものは、大きさが決まるまで出さない
+  let hopes = useThumb ? 2 : 1;                              // まだ表示できるかもしれない画像の数
+  const lost = () => { if (--hopes === 0) failed(); };
+  const noPercent = () => { percent.textContent = ''; };     // 元の画像を表示できない形式や、決まった大きさのない SVG
   // 大きな画像は、まず縮小画像を出してから元の画像に差し替える
-  if (useThumb) img.src = apiUrl('thumb', { path: item.path, size: 'l', v: item.mtime });
+  if (useThumb) {
+    img.addEventListener('error', lost, { once: true });
+    img.src = apiUrl('thumb', { path: item.path, size: 'l', v: item.mtime });
+  }
   const full = useThumb ? new Image() : img;
-  loadFrom(full, item, () => { if (!useThumb || !img.naturalWidth) failed(); });
+  loadFrom(full, item, () => { noPercent(); lost(); }, img);
   if (useThumb) full.addEventListener('load', () => { img.src = full.src; });
   full.addEventListener('load', ready, { once: true });
   img.addEventListener('load', () => {
@@ -6390,13 +6400,15 @@ function showImage(stage, item, step, failed, ready) {
     img.hidden = false;
     img.classList.toggle('alpha', /^(png|gif|webp|svg|avif|ico|apng)$/.test(extOf(item.name)));
     zoom.layout(vector || preview, !preview && !vector);
+    if (vector) noPercent();
   });
   stage.classList.add('pan');
   stage.append(img, el('div', { class: 'zoom' },
     iconButton('zoom-out', t('zoom_out'), () => zoom.key('-')), percent,
     iconButton('zoom-in', t('zoom_in'), () => zoom.key('+')),
     iconButton('fit', t('zoom_fit'), () => zoom.key('0'))));
-  return zoom;
+  // 別のファイルに移ったら読み込みをやめ、次の画像に回線を譲る
+  return { ...zoom, stop: () => { zoom.stop(); full.removeAttribute('src'); } };
 }
 
 /** 画像の拡大と移動 (ホイール・ピンチ・ダブルクリック・ドラッグ・スワイプ)。step(±1) で前後、step(0) で閉じる */
@@ -6405,23 +6417,29 @@ function makeZoom(stage, img, percent, step) {
   const points = new Map();
   let [k, x, y] = [1, 0, 0];                                 // 倍率 (画面に収めた状態が1) と位置
   let [fit, grow, real] = [1, false, false];                 // 収めたときの元画像に対する倍率、拡大してでも収めるか、元画像か
+  let [w, h] = [0, 0];                                       // 収めたときの大きさ
   let from = null;
   let touch = false;
   let lastTap = 0;
   const limit = (v, max) => Math.max(-max, Math.min(max, v));
+  /** 画素の境目に合わせて、にじまないようにする */
+  const snap = (v) => Math.round(v * devicePixelRatio) / devicePixelRatio;
+  /** 今の倍率と位置を画面に出す。scale() で伸ばさず、その倍率の大きさで描かせるので、縦や横に長い画像でもぼやけない */
   const apply = () => {
-    x = limit(x, Math.max(0, (img.offsetWidth * k - stage.clientWidth) / 2));
-    y = limit(y, Math.max(0, (img.offsetHeight * k - stage.clientHeight) / 2));
-    img.style.transform = `translate(${x}px, ${y}px) scale(${k})`;
+    if (!w) return;                                          // まだ読み込み中。大きさが決まったら layout() から呼ばれる
+    const [spaceX, spaceY] = [stage.clientWidth - w * k, stage.clientHeight - h * k];
+    x = limit(x, Math.max(0, -spaceX / 2));
+    y = limit(y, Math.max(0, -spaceY / 2));
+    Object.assign(img.style, { width: w * k + 'px', height: h * k + 'px', transform: `translate(${snap(spaceX / 2 + x)}px, ${snap(spaceY / 2 + y)}px)` });
     stage.classList.toggle('big', k > 1);
-    percent.textContent = real ? Math.round(k * fit * 100) + '%' : '';
+    if (real) percent.textContent = Math.round(k * fit * 100) + '%';
   };
   const layout = (newGrow = grow, newReal = real) => {
     [grow, real] = [newGrow, newReal];
-    const [w, h] = [img.naturalWidth || 300, img.naturalHeight || 300];
-    fit = Math.min(stage.clientWidth / w, stage.clientHeight / h, grow ? Infinity : 1);
-    img.style.width = w * fit + 'px';
-    img.style.height = h * fit + 'px';
+    const size = [img.naturalWidth || 300, img.naturalHeight || 300];
+    fit = Math.min(stage.clientWidth / size[0], stage.clientHeight / size[1], grow ? Infinity : 1);
+    [w, h] = size.map((v) => v * fit);
+    img.classList.add('placed');
     apply();
   };
   /** 座標は stage の中心が原点。そこにある部分が動かないように拡大する */
